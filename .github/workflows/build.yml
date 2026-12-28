@@ -13,10 +13,10 @@ jobs:
         shell: bash
       - name: iperf3 server
         run: |
-          choco install iperf3 -y --no-progress
-          $exe = (Get-ChildItem "C:\ProgramData\chocolatey" -Recurse -Filter iperf3.exe | Sort-Object Length -Descending)[0].FullName
-          & $exe --version
-          Start-Process $exe -ArgumentList "-s","-p","5299" -WindowStyle Hidden
+          C:\msys64\usr\bin\pacman.exe -Sy --noconfirm iperf3
+          C:\msys64\usr\bin\iperf3.exe --version
+          $env:PATH = "C:\msys64\usr\bin;$env:PATH"
+          Start-Process C:\msys64\usr\bin\iperf3.exe -ArgumentList "-s","-p","5299" -WindowStyle Hidden
           Start-Sleep 2
       - name: test
         run: cargo test --release --locked -- --nocapture
