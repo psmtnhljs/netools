@@ -1,4 +1,4 @@
-use super::{drain, millis, waker};
+use super::{drain, millis, trim_log, waker};
 use crate::i18n::tr;
 use crate::net::ping::{Config, Event, run};
 use crate::net::{Family, Job, Stats, spawn};
@@ -73,9 +73,7 @@ impl Page {
             }
             Event::Error(e) => *error = Some(e),
         });
-        if log.len() > 20_000 {
-            log.drain(1..10_000);
-        }
+        trim_log(log);
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
@@ -103,27 +101,8 @@ impl Page {
         if let Some(e) = &self.error {
             error(ui, e);
         }
-        if self.log.is_empty() {
-            return;
+        if !self.log.is_empty() {
+            series(ui, "ping-log", None, &self.stats, &self.log);
         }
-        let s = &self.stats;
-        card(ui, |ui| {
-            let color = loss_color(ui, s);
-            figures(
-                ui,
-                &[
-                    (tr("丢包", "Loss"), format!("{:.1}%", s.loss_percent()), Some(color)),
-                    (tr("已收 / 已发", "Received / sent"), format!("{} / {}", s.received, s.sent), None),
-                    (tr("最小", "Min"), ms(s.avg().map(|_| s.min)), None),
-                    (tr("平均", "Average"), ms(s.avg()), None),
-                    (tr("最大", "Max"), ms(s.avg().map(|_| s.max)), None),
-                    (tr("抖动", "Jitter"), ms(s.jitter()), None),
-                ],
-            );
-            let history: Vec<_> = s.history.iter().copied().collect();
-            strip(ui, &history, 72.0, |v| ms(Some(v.into())));
-        });
-        section(ui, tr("输出", "Output"), Some(&|| self.log.join("\n")));
-        log(ui, "ping-log", &self.log, true);
     }
 }

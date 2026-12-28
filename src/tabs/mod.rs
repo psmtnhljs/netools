@@ -26,6 +26,13 @@ fn waker(ui: &eframe::egui::Ui) -> crate::net::Wake {
     std::sync::Arc::new(move || ctx.request_repaint())
 }
 
+/// Drops old lines from the log of a test that runs for days. The first line is its title.
+fn trim_log(log: &mut Vec<String>) {
+    if log.len() > 20_000 {
+        log.drain(1..10_000);
+    }
+}
+
 fn millis(ms: u32) -> std::time::Duration {
     std::time::Duration::from_millis(ms.into())
 }
