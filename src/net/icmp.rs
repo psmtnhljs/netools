@@ -43,7 +43,8 @@ mod imp {
         ip: IpAddr,
         size: usize,
         seq: u16,
-        backend: Backend,
+        /// Opened by the first ping, and again by later ones while there is no route.
+        backend: Option<Backend>,
     }
 
     enum Backend {
@@ -59,18 +60,23 @@ mod imp {
 
     impl Pinger {
         pub fn new(ip: IpAddr, size: usize) -> Result<Self, String> {
-            Ok(Self { ip, size, seq: 0, backend: open(ip).unwrap_or(Backend::Program) })
+            Ok(Self { ip, size, seq: 0, backend: None })
         }
 
         pub fn ping(&mut self, timeout: Duration) -> Result<Reply, Fail> {
             self.seq = self.seq.wrapping_add(1);
-            match &self.backend {
+            let backend = match &mut self.backend {
+                Some(b) => b,
+                none => none.insert(open(self.ip).map_err(|e| Fail::from_io(&e))?),
+            };
+            match backend {
                 Backend::Socket { sock, id } => echo(sock, self.ip, *id, self.seq, self.size, timeout),
                 Backend::Program => program(self.ip, self.size, timeout),
             }
         }
     }
 
+    /// Fails when there is no route to `ip`.
     fn open(ip: IpAddr) -> io::Result<Backend> {
         let (domain, proto) = match ip {
             IpAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4),
@@ -81,14 +87,30 @@ mod imp {
             Err(_) => {
                 let salt = std::process::id() as u16;
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).wrapping_add(salt);
-                (Socket::new(domain, Type::RAW, Some(proto))?, Some(id))
+                match Socket::new(domain, Type::RAW, Some(proto)) {
+                    Ok(s) => (s, Some(id)),
+                    Err(_) => return Ok(Backend::Program),
+                }
             }
         };
         // Ask for the TTL of each reply; it is only informational.
-        let (level, option) = match ip {
-            IpAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_RECVTTL),
-            IpAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_RECVHOPLIMIT),
-        };
+        match ip {
+            IpAddr::V4(_) => switch_on(&sock, libc::IPPROTO_IP, libc::IP_RECVTTL),
+            IpAddr::V6(_) => switch_on(&sock, libc::IPPROTO_IPV6, libc::IPV6_RECVHOPLIMIT),
+        }
+        // Without this Linux keeps "host unreachable" to itself, and it looks like a timeout.
+        #[cfg(target_os = "linux")]
+        match ip {
+            IpAddr::V4(_) => switch_on(&sock, libc::IPPROTO_IP, libc::IP_RECVERR),
+            IpAddr::V6(_) => switch_on(&sock, libc::IPPROTO_IPV6, libc::IPV6_RECVERR),
+        }
+        // Connecting makes the kernel drop other hosts' packets.
+        sock.connect(&SocketAddr::new(ip, 0).into())?;
+        Ok(Backend::Socket { sock, id })
+    }
+
+    /// Sets a yes/no socket option. Failing only costs detail in the results.
+    fn switch_on(sock: &Socket, level: libc::c_int, option: libc::c_int) {
         let on: libc::c_int = 1;
         // SAFETY: `on` outlives the call and its size is passed along.
         unsafe {
@@ -100,9 +122,6 @@ mod imp {
                 size_of_val(&on) as libc::socklen_t,
             );
         }
-        // Connecting makes the kernel drop other hosts' packets and report "unreachable".
-        sock.connect(&SocketAddr::new(ip, 0).into())?;
-        Ok(Backend::Socket { sock, id })
     }
 
     fn checksum(data: &[u8]) -> u16 {
@@ -131,19 +150,32 @@ mod imp {
             packet[2..4].copy_from_slice(&sum);
         }
 
+        let is_ours = |data: &[u8], kind: u8| {
+            data.len() >= 8
+                && data[0] == kind
+                && data[6..8] == seq.to_be_bytes()
+                && id.is_none_or(|id| data[4..6] == id.to_be_bytes())
+        };
+        let mut buf = vec![0u8; size + 256];
+        // A late error about an earlier packet would make this send fail.
+        queued_errors(sock, &mut buf, |_| false);
         let start = Instant::now();
         sock.send(&packet).map_err(|e| Fail::from_io(&e))?;
-        let mut buf = vec![0u8; size + 256];
         loop {
             let left = timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
                 return Err(Fail::Timeout);
             }
             sock.set_read_timeout(Some(left.max(Duration::from_millis(1)))).map_err(|e| Fail::from_io(&e))?;
-            let (len, mut ttl) = match receive(sock, &mut buf) {
+            let (len, mut ttl) = match receive(sock, &mut buf, 0) {
                 Ok(v) => v,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(Fail::from_io(&e)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(Fail::Timeout),
+                // An error queue that only speaks of other packets says nothing about this one.
+                Err(e) => match queued_errors(sock, &mut buf, |data| is_ours(data, request)) {
+                    Some(false) => continue,
+                    _ => return Err(Fail::from_io(&e)),
+                },
             };
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             let mut data = &buf[..len];
@@ -152,18 +184,30 @@ mod imp {
                 ttl = data.get(8).copied();
                 data = data.get(usize::from(data[0] & 15) * 4..).unwrap_or(&[]);
             }
-            let ours = data.len() >= 8
-                && data[0] == reply
-                && data[6..8] == seq.to_be_bytes()
-                && id.is_none_or(|id| data[4..6] == id.to_be_bytes());
-            if ours {
+            if is_ours(data, reply) {
                 return Ok(Reply { ms, ttl });
             }
         }
     }
 
+    /// Empties the queue of ICMP errors, each of which quotes the packet it is about.
+    /// Returns whether `ours` recognised one of them, or `None` if the queue was empty.
+    #[cfg(target_os = "linux")]
+    fn queued_errors(sock: &Socket, buf: &mut [u8], ours: impl Fn(&[u8]) -> bool) -> Option<bool> {
+        let mut found = None;
+        while let Ok((len, _)) = receive(sock, buf, libc::MSG_ERRQUEUE) {
+            found = Some(found == Some(true) || ours(&buf[..len]));
+        }
+        found
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn queued_errors(_: &Socket, _: &mut [u8], _: impl Fn(&[u8]) -> bool) -> Option<bool> {
+        None
+    }
+
     /// `recvmsg`, returning the length and the TTL / hop limit.
-    fn receive(sock: &Socket, buf: &mut [u8]) -> io::Result<(usize, Option<u8>)> {
+    fn receive(sock: &Socket, buf: &mut [u8], flags: libc::c_int) -> io::Result<(usize, Option<u8>)> {
         let mut control = [0u64; 16]; // u64 for cmsghdr alignment
         let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
         // SAFETY: all-zero is a valid msghdr; every pointer set below outlives the call,
@@ -174,7 +218,7 @@ mod imp {
             msg.msg_iovlen = 1;
             msg.msg_control = control.as_mut_ptr().cast();
             msg.msg_controllen = size_of_val(&control) as _;
-            let n = libc::recvmsg(sock.as_raw_fd(), &raw mut msg, 0);
+            let n = libc::recvmsg(sock.as_raw_fd(), &raw mut msg, flags);
             if n < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -218,10 +262,10 @@ mod imp {
                 .into(),
             )
         })?;
-        parse_program(&String::from_utf8_lossy(&out.stdout))
+        parse_program(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
     }
 
-    fn parse_program(text: &str) -> Result<Reply, Fail> {
+    fn parse_program(text: &str, errors: &str) -> Result<Reply, Fail> {
         let after = |key: &str| {
             let rest = &text[text.find(key)? + key.len()..];
             rest.split(|c: char| !c.is_ascii_digit() && c != '.').next()
@@ -230,7 +274,13 @@ mod imp {
             let ttl = after("ttl=").or_else(|| after("hlim=")).and_then(|v| v.parse().ok());
             return Ok(Reply { ms, ttl });
         }
-        Err(if text.to_lowercase().contains("unreachable") { Fail::Unreachable } else { Fail::Timeout })
+        let unreachable = |s: &str| s.to_lowercase().contains("unreachable");
+        Err(match errors.lines().next() {
+            _ if unreachable(text) || unreachable(errors) => Fail::Unreachable,
+            // It gave up before sending anything, for example for lack of permission.
+            Some(why) if text.trim().is_empty() => Fail::Other(why.to_owned()),
+            _ => Fail::Timeout,
+        })
     }
 
     #[cfg(test)]
@@ -239,11 +289,15 @@ mod imp {
 
         #[test]
         fn reads_ping_output() {
-            let ok = parse_program("64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=3.42 ms").unwrap();
+            let ok = parse_program("64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=3.42 ms", "").unwrap();
             assert_eq!((ok.ms, ok.ttl), (3.42, Some(57)));
             let gone = "From 10.0.0.1 icmp_seq=1 Destination Host Unreachable";
-            assert_eq!(parse_program(gone).unwrap_err(), Fail::Unreachable);
-            assert_eq!(parse_program("1 packets transmitted, 0 received").unwrap_err(), Fail::Timeout);
+            assert_eq!(parse_program(gone, "").unwrap_err(), Fail::Unreachable);
+            assert_eq!(parse_program("1 packets transmitted, 0 received", "").unwrap_err(), Fail::Timeout);
+            let no_route = "ping: connect: Network is unreachable";
+            assert_eq!(parse_program("", no_route).unwrap_err(), Fail::Unreachable);
+            let denied = "ping: socket: Operation not permitted";
+            assert_eq!(parse_program("", denied).unwrap_err(), Fail::Other(denied.into()));
         }
 
         #[test]
