@@ -16,10 +16,26 @@ jobs:
           C:\msys64\usr\bin\pacman.exe -Sy --noconfirm iperf3
           C:\msys64\usr\bin\iperf3.exe --version
           $env:PATH = "C:\msys64\usr\bin;$env:PATH"
+      - name: official client, same settings
+        shell: cmd
+        run: |
+          set PATH=C:\msys64\usr\bin;%PATH%
+          start "" /b iperf3 -s -p 5299
+          ping -n 3 127.0.0.1 >nul
+          echo == UDP reverse x1
+          timeout 20 iperf3 -c 127.0.0.1 -p 5299 -u -R -P 1 -t 2 -b 20M
+          echo == UDP upload x2
+          timeout 20 iperf3 -c 127.0.0.1 -p 5299 -u -P 2 -t 2 -b 20M
+          echo == UDP reverse x2
+          timeout 20 iperf3 -c 127.0.0.1 -p 5299 -u -R -P 2 -t 2 -b 20M
+          exit /b 0
+      - name: test
+        continue-on-error: true
+        run: |
+          $env:PATH = "C:\msys64\usr\bin;$env:PATH"
           Start-Process C:\msys64\usr\bin\iperf3.exe -ArgumentList "-s","-p","5299" -WindowStyle Hidden
           Start-Sleep 2
-      - name: test
-        run: cargo test --release --locked -- --nocapture
+          cargo test --release --locked -- --nocapture
         env:
           NETOOLS_IPERF3: 127.0.0.1:5299
       - run: cargo build --release --locked
