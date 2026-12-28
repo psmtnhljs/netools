@@ -326,8 +326,20 @@ fn test(cfg: &Config, tx: &Tx<Event>) -> Result<Option<Summary>, String> {
                 send_json(&mut control, &params).map_err(io_text)?;
             }
             CREATE_STREAMS => {
-                for _ in 0..cfg.parallel {
-                    streams.push(open_stream(addr, cfg.udp, &cookie)?);
+                for i in 0..cfg.parallel {
+                    let stream = open_stream(addr, cfg.udp, &cookie).map_err(|e| {
+                        if cfg.udp && i > 0 {
+                            // The first stream got through, so it is not the firewall.
+                            tr(
+                                "服务器没有接受第二个 UDP 连接。Windows 版 iperf3 服务端有这个限制，请把并发连接改为 1",
+                                "The server did not accept a second UDP stream. iperf3 servers on Windows have this limit; set Streams to 1",
+                            )
+                            .into()
+                        } else {
+                            e
+                        }
+                    })?;
+                    streams.push(stream);
                 }
             }
             TEST_START => {}
