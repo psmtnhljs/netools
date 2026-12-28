@@ -535,7 +535,7 @@ mod tests {
         let Ok(server) = std::env::var("NETOOLS_IPERF3") else { return };
         let (host, port) = server.rsplit_once(':').unwrap();
         for (udp, reverse, parallel) in
-            [(false, false, 1), (false, true, 1), (false, false, 3), (true, false, 1), (true, true, 2)]
+            [(false, false, 1), (false, true, 1), (false, false, 3), (true, false, 1), (true, true, 1), (true, true, 2)]
         {
             let what = format!("udp={udp} reverse={reverse} parallel={parallel}");
             let cfg = Config {
