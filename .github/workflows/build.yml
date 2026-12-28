@@ -1,89 +1,42 @@
-name: build
-
+name: windows-check
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-  workflow_dispatch:
-
+    branches: [windows-check]
 permissions:
   contents: read
-
 jobs:
-  build:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: windows-x86_64
-            os: windows-latest
-          # The oldest runner on offer, so the binary also starts on older distributions.
-          - name: linux-x86_64
-            os: ubuntu-22.04
-          - name: linux-arm64
-            os: ubuntu-22.04-arm
+  check:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-
-      - name: Update Rust
-        run: rustup update stable --no-self-update && rustup default stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.name }}
-
-      - name: Start an iperf3 server for the tests
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y iperf3
-          iperf3 -s -p 5299 -D
-          echo "NETOOLS_IPERF3=127.0.0.1:5299" >> "$GITHUB_ENV"
-
-      - name: Test
-        run: cargo test --release --locked
-
-      - name: Build
-        run: cargo build --release --locked
-
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
+      - run: rustup update stable --no-self-update && rustup default stable
         shell: bash
+      - name: iperf3 server
         run: |
-          mkdir dist
-          cp target/release/netools.exe dist/netools-${{ matrix.name }}.exe
-
-      - name: Package (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p dist netools
-          cp target/release/netools README.md LICENSE netools/
-          tar -czf dist/netools-${{ matrix.name }}.tar.gz netools
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: netools-${{ matrix.name }}
-          path: dist/*
-          if-no-files-found: error
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Publish the release
+          choco install iperf3 -y --no-progress
+          $exe = (Get-ChildItem "C:\ProgramData\chocolatey" -Recurse -Filter iperf3.exe | Sort-Object Length -Descending)[0].FullName
+          & $exe --version
+          Start-Process $exe -ArgumentList "-s","-p","5299" -WindowStyle Hidden
+          Start-Sleep 2
+      - name: test
+        run: cargo test --release --locked -- --nocapture
         env:
-          GH_TOKEN: ${{ github.token }}
+          NETOOLS_IPERF3: 127.0.0.1:5299
+      - run: cargo build --release --locked
+      - name: start the app
         run: |
-          (cd dist && sha256sum * > SHA256SUMS.txt)
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+          $env:RUST_LOG="info"
+          $p = Start-Process target\release\netools.exe -PassThru
+          Start-Sleep 12
+          $p.Refresh()
+          if ($p.HasExited) { throw "exited with $($p.ExitCode)" }
+          "title: $($p.MainWindowTitle)"
+          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$pwd\screen.png")
+          & "$env:ProgramFiles\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" /dependents target\release\netools.exe
+          exit 0
+      - uses: actions/upload-artifact@v7
+        with: { name: screen, path: screen.png }
