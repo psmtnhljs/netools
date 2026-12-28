@@ -19,6 +19,7 @@ enum View {
 #[serde(default)]
 pub struct Page {
     method: String,
+    #[serde(serialize_with = "save_url")]
     url: String,
     connect_to: String,
     follow: bool,
@@ -71,6 +72,21 @@ impl Default for Page {
             view: View::Body,
         }
     }
+}
+
+/// The URL as it may be written to disk: no user name, password or query string,
+/// since those are where API keys go.
+fn without_secrets(url: &str) -> String {
+    let url = url.split(['?', '#']).next().unwrap_or("");
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let (scheme, rest) = url.split_at(start);
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    format!("{scheme}{host}{path}")
+}
+
+fn save_url<S: serde::Serializer>(url: &str, to: S) -> Result<S::Ok, S::Error> {
+    to.serialize_str(&without_secrets(url))
 }
 
 fn lines(text: &str) -> Vec<String> {
@@ -207,7 +223,13 @@ impl Page {
                         |ui| area(ui, "curl-body", &mut self.body, "{\"model\": \"…\"}", 5),
                     );
                 });
-                note(ui, tr("请求头和正文不会保存到磁盘。", "Headers and body are never saved to disk."));
+                note(
+                    ui,
+                    tr(
+                        "请求头、正文，以及网址里的密码和 ? 后面的参数不会保存到磁盘。",
+                        "Headers, body, and any password or ?query in the URL are never saved to disk.",
+                    ),
+                );
             });
             if !self.url.trim().is_empty() && ui.button(tr("复制为 curl 命令", "Copy as curl command")).clicked() {
                 ui.ctx().copy_text(command_line(&self.config()));
@@ -299,4 +321,23 @@ fn timing_bar(ui: &mut Ui, t: &Timing) {
         }
         ui.label(RichText::new(format!("{} {}", tr("总计", "Total"), ms(Some(t.total)))).small().strong());
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_url_has_no_secrets() {
+        for (url, saved) in [
+            ("https://api.example.com/v1/models", "https://api.example.com/v1/models"),
+            ("https://me:secret@a.com:8443/v1?key=secret#x", "https://a.com:8443/v1"),
+            ("a.com?key=secret", "a.com"),
+            ("https://a.com/@scope/pkg", "https://a.com/@scope/pkg"),
+        ] {
+            assert_eq!(without_secrets(url), saved);
+        }
+        let page = Page { url: "https://a.com/?key=secret".into(), headers: "X: secret".into(), ..Page::default() };
+        assert!(!serde_json::to_string(&page).unwrap().contains("secret"));
+    }
 }

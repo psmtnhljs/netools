@@ -60,12 +60,69 @@ pub struct Timing {
     pub total: f64,
 }
 
+/// libcurl's connect and TLS timers after one hop, in seconds since the start of
+/// that hop and added up over the hops before it. A phase that was skipped adds 0.
+#[derive(Clone, Copy, Default)]
+struct Hop {
+    connect: f64,
+    tls: f64,
+}
+
+impl Timing {
+    /// All arguments are libcurl's sums over every hop, in seconds. With an http ->
+    /// https redirect those alone do not tell how long TLS took: the connect time
+    /// covers both hops and the TLS mark only the second. Hence `hops`.
+    fn new(dns: f64, hops: &[Hop], first_byte: f64, total: f64) -> Self {
+        let (mut tls, mut connected, mut before) = (0.0, 0.0, Hop::default());
+        for hop in hops {
+            let connect = hop.connect - before.connect;
+            let secured = hop.tls - before.tls;
+            tls += if secured > 0.0 { (secured - connect).max(0.0) } else { 0.0 };
+            connected += connect.max(secured);
+            before = *hop;
+        }
+        let ms = |seconds: f64| seconds.max(0.0) * 1000.0;
+        Self {
+            dns: ms(dns),
+            tcp: ms(before.connect - dns),
+            tls: ms(tls),
+            wait: ms(first_byte - connected),
+            download: ms(total - first_byte),
+            total: ms(total),
+        }
+    }
+}
+
 struct Collect<'a> {
     headers: Vec<u8>,
     body: Vec<u8>,
     size: u64,
     last_report: Instant,
     tx: &'a Tx<Event>,
+    /// The handle this belongs to; null until the transfer starts.
+    easy: *mut curl_sys::CURL,
+    hops: Vec<Hop>,
+}
+
+impl Collect<'_> {
+    /// Notes the timers of the current hop. A hop can have several status lines (a proxy's
+    /// answer to CONNECT, "100 Continue"), of which the last has the final figures.
+    fn note_hop(&mut self) {
+        if self.easy.is_null() {
+            return;
+        }
+        let mut hop = Hop::default();
+        let mut redirects: std::ffi::c_long = 0;
+        // SAFETY: libcurl is calling us from inside this handle's transfer, so it is alive, and
+        // reading its info in a callback is allowed. Each pointer has the type its item asks for.
+        unsafe {
+            curl_sys::curl_easy_getinfo(self.easy, curl_sys::CURLINFO_CONNECT_TIME, &raw mut hop.connect);
+            curl_sys::curl_easy_getinfo(self.easy, curl_sys::CURLINFO_APPCONNECT_TIME, &raw mut hop.tls);
+            curl_sys::curl_easy_getinfo(self.easy, curl_sys::CURLINFO_REDIRECT_COUNT, &raw mut redirects);
+        }
+        self.hops.truncate(redirects as usize);
+        self.hops.push(hop);
+    }
 }
 
 impl Handler for Collect<'_> {
@@ -85,6 +142,7 @@ impl Handler for Collect<'_> {
         if data.starts_with(b"HTTP/") {
             self.body.clear();
             self.size = 0;
+            self.note_hop();
         }
         self.headers.extend_from_slice(data);
         true
@@ -131,30 +189,30 @@ pub fn run(cfg: &Config, tx: &Tx<Event>) {
 }
 
 fn request(cfg: &Config, tx: &Tx<Event>) -> Result<Response, String> {
-    let handler = Collect { headers: Vec::new(), body: Vec::new(), size: 0, last_report: Instant::now(), tx };
+    let handler = Collect {
+        headers: Vec::new(),
+        body: Vec::new(),
+        size: 0,
+        last_report: Instant::now(),
+        tx,
+        easy: std::ptr::null_mut(),
+        hops: Vec::new(),
+    };
     let mut easy = Easy2::new(handler);
     configure(cfg, &mut easy).map_err(|e| e.to_string())?;
+    easy.get_mut().easy = easy.raw();
     if let Err(e) = easy.perform() {
         let detail = e.extra_description().unwrap_or(e.description()).to_owned();
         return Err(format!("curl ({}): {detail}", e.code()));
     }
 
-    let ms = |d: Result<Duration, curl::Error>| d.unwrap_or_default().as_secs_f64() * 1000.0;
-    let dns = ms(easy.namelookup_time());
-    let connect = ms(easy.connect_time());
-    let tls = ms(easy.appconnect_time());
-    let first = ms(easy.starttransfer_time());
-    let total = ms(easy.total_time());
-    // libcurl's marks are cumulative; a skipped phase (reused connection, no TLS) reads 0.
-    let connected = if tls > 0.0 { tls } else { connect };
-    let timing = Timing {
-        dns,
-        tcp: (connect - dns).max(0.0),
-        tls: if tls > 0.0 { (tls - connect).max(0.0) } else { 0.0 },
-        wait: (first - connected).max(0.0),
-        download: (total - first).max(0.0),
-        total,
-    };
+    let seconds = |d: Result<Duration, curl::Error>| d.unwrap_or_default().as_secs_f64();
+    let timing = Timing::new(
+        seconds(easy.namelookup_time()),
+        &easy.get_ref().hops,
+        seconds(easy.starttransfer_time()),
+        seconds(easy.total_time()),
+    );
     let remote = match easy.primary_ip() {
         Ok(Some(ip)) => {
             let port = easy.primary_port().unwrap_or(0);
@@ -232,6 +290,9 @@ pub fn command_line(cfg: &Config) -> String {
     match cfg.method.as_str() {
         "GET" => {}
         "HEAD" => out = "curl -I".into(),
+        // --data-raw below makes it a POST. -X would also repeat it after a 303 redirect,
+        // which is to be followed with GET.
+        "POST" => {}
         m => out += &format!(" -X {m}"),
     }
     if cfg.follow {
@@ -252,7 +313,7 @@ pub fn command_line(cfg: &Config) -> String {
     for h in effective_headers(cfg) {
         out += &format!(" -H {}", quote(&h));
     }
-    if takes_body(&cfg.method) && !cfg.body.is_empty() {
+    if cfg.method == "POST" || takes_body(&cfg.method) && !cfg.body.is_empty() {
         out += &format!(" --data-raw {}", quote(&cfg.body));
     }
     out + " " + &quote(cfg.url.trim())
@@ -360,6 +421,59 @@ mod tests {
     #[test]
     fn command_line_quotes() {
         let cfg = Config { method: "POST".into(), body: "it's".into(), follow: true, ..base("http://a/") };
-        assert_eq!(command_line(&cfg), r"curl -i -X POST -L -m 5 --data-raw 'it'\''s' 'http://a/'");
+        assert_eq!(command_line(&cfg), r"curl -i -L -m 5 --data-raw 'it'\''s' 'http://a/'");
+        let with = |method: &str, body: &str| {
+            command_line(&Config { method: method.into(), body: body.into(), ..base("http://a/") })
+        };
+        assert_eq!(with("POST", ""), "curl -i -m 5 --data-raw '' 'http://a/'");
+        assert_eq!(with("PUT", "x"), "curl -i -X PUT -m 5 --data-raw 'x' 'http://a/'");
+        assert_eq!(with("DELETE", ""), "curl -i -X DELETE -m 5 'http://a/'");
+    }
+
+    fn assert_timing(t: &Timing, expected: [f64; 6]) {
+        let got = [t.dns, t.tcp, t.tls, t.wait, t.download, t.total];
+        assert!(got.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?} is not {expected:?}");
+    }
+
+    #[test]
+    fn timing_of_one_request() {
+        let plain = Hop { connect: 0.030, tls: 0.0 };
+        assert_timing(&Timing::new(0.010, &[plain], 0.070, 0.075), [10.0, 20.0, 0.0, 40.0, 5.0, 75.0]);
+        let secure = Hop { connect: 0.030, tls: 0.080 };
+        assert_timing(&Timing::new(0.010, &[secure], 0.100, 0.100), [10.0, 20.0, 50.0, 20.0, 0.0, 100.0]);
+    }
+
+    #[test]
+    fn timing_across_redirects() {
+        // http: dns 10, tcp 20, wait 40. Then https: dns 5, tcp 20, tls 50, wait 30.
+        let http = Hop { connect: 0.030, tls: 0.0 };
+        let https = Hop { connect: 0.055, tls: 0.075 };
+        let sums = (0.015, 0.175, 0.175);
+        assert_timing(&Timing::new(sums.0, &[http, https], sums.1, sums.2), [15.0, 40.0, 50.0, 70.0, 0.0, 175.0]);
+        // A third hop on the same connection adds neither connect nor TLS time.
+        assert_timing(&Timing::new(0.015, &[http, https, https], 0.2, 0.2), [15.0, 40.0, 50.0, 95.0, 0.0, 200.0]);
+    }
+
+    #[test]
+    fn follows_a_redirect() {
+        let (port, target) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let answer = format!(
+            "HTTP/1.1 303 See Other\r\nLocation: http://127.0.0.1:{port}/b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (first_port, first) = serve_once(answer.leak().as_bytes());
+        let r = fetch(Config {
+            method: "POST".into(),
+            body: "x".into(),
+            follow: true,
+            ..base(&format!("http://127.0.0.1:{first_port}/a"))
+        })
+        .unwrap();
+        assert!(first.join().unwrap().starts_with("POST /a "));
+        assert!(target.join().unwrap().starts_with("GET /b "));
+        assert_eq!((r.code, r.body.as_slice()), (200, &b"ok"[..]));
+        // Both servers wait 300 ms before they answer.
+        let t = &r.timing;
+        assert!(t.wait > 500.0 && t.tls == 0.0 && t.tcp < 100.0, "{t:?}");
+        assert!((t.dns + t.tcp + t.wait + t.download - t.total).abs() < 5.0, "{t:?}");
     }
 }
