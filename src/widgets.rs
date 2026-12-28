@@ -133,13 +133,18 @@ pub fn note(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).small().color(palette(ui).dim));
 }
 
+/// Roughly how wide `text` is in the 16-point figures below; Chinese characters are square.
+fn figure_width(text: &str) -> f32 {
+    text.chars().map(|c| if c.is_ascii() { 9.8 } else { 16.0 }).sum()
+}
+
 /// Figures in a row: caption above, value below.
 pub fn figures(ui: &mut Ui, items: &[(&str, String, Option<Color32>)]) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 24.0;
         for (label, value, color) in items {
             // Close enough to the text's real width to decide where to wrap.
-            let width = (value.chars().count() as f32 * 9.8).max(label.chars().count() as f32 * 9.0);
+            let width = figure_width(value).max(label.chars().count() as f32 * 9.0);
             field(ui, label, width, |ui| {
                 let color = color.unwrap_or(palette(ui).text);
                 ui.add(egui::Label::new(RichText::new(value).font(mono(16.0)).color(color)).extend());
@@ -171,7 +176,7 @@ pub fn rate(mbps: f64) -> String {
     if mbps >= 1000.0 { format!("{:.2} Gbit/s", mbps / 1000.0) } else { format!("{mbps:.1} Mbit/s") }
 }
 
-pub fn loss_color(ui: &Ui, s: &Stats) -> Color32 {
+fn loss_color(ui: &Ui, s: &Stats) -> Color32 {
     let p = palette(ui);
     match (s.sent, s.received) {
         (0, _) => p.dim,
@@ -209,6 +214,30 @@ pub fn strip(ui: &mut Ui, values: &[Option<f32>], height: f32, show: impl Fn(f32
             response.on_hover_text(v.map_or_else(|| tr("没有回应", "no answer").to_owned(), show));
         }
     }
+}
+
+/// The results of probing one target over and over: figures, a bar per probe, and the log.
+/// `state` is shown in front of the other figures.
+pub fn series(ui: &mut Ui, id: &str, state: Option<(String, Color32)>, s: &Stats, lines: &[String]) {
+    card(ui, |ui| {
+        let mut items = Vec::new();
+        if let Some((text, color)) = state {
+            items.push((tr("状态", "State"), text, Some(color)));
+        }
+        items.extend([
+            (tr("丢包", "Loss"), format!("{:.1}%", s.loss_percent()), Some(loss_color(ui, s))),
+            (tr("已收 / 已发", "Received / sent"), format!("{} / {}", s.received, s.sent), None),
+            (tr("最小", "Min"), ms(s.avg().map(|_| s.min)), None),
+            (tr("平均", "Average"), ms(s.avg()), None),
+            (tr("最大", "Max"), ms(s.avg().map(|_| s.max)), None),
+            (tr("抖动", "Jitter"), ms(s.jitter()), None),
+        ]);
+        figures(ui, &items);
+        let history: Vec<_> = s.history.iter().copied().collect();
+        strip(ui, &history, 72.0, |v| ms(Some(v.into())));
+    });
+    section(ui, tr("输出", "Output"), Some(&|| lines.join("\n")));
+    log(ui, id, lines, true);
 }
 
 pub struct Column {

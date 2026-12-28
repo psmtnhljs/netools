@@ -1415,6 +1415,7 @@ name = "netools"
 version = "0.1.0"
 dependencies = [
  "curl",
+ "curl-sys",
  "eframe",
  "libc",
  "libz-sys",

@@ -9,6 +9,8 @@ readme = "README.md"
 
 [dependencies]
 curl = { version = "0.4.51", features = ["static-curl", "static-ssl", "http2"] }
+# Only here to read libcurl's timers in the middle of a transfer.
+curl-sys = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 socket2 = { version = "0.6", features = ["all"] }

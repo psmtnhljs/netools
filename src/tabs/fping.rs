@@ -49,12 +49,13 @@ impl Default for Page {
 }
 
 impl Row {
-    fn state(&self) -> String {
+    fn state(&self, running: bool) -> String {
         match &self.failure {
             _ if self.stats.received > 0 => tr("在线", "alive").into(),
             Some(Fail::Timeout) => tr("无响应", "no answer").into(),
             Some(e) => e.text(),
-            None => tr("检测中", "checking").into(),
+            None if running => tr("检测中", "checking").into(),
+            None => tr("未检测", "not checked").into(),
         }
     }
 }
@@ -94,7 +95,7 @@ impl Page {
         });
     }
 
-    fn as_text(rows: &[&Row]) -> String {
+    fn as_text(rows: &[&Row], running: bool) -> String {
         let mut out = String::from("host\tip\tstate\tloss%\tmin_ms\tavg_ms\tmax_ms\n");
         for r in rows {
             let ip = r.ip.map(|i| i.to_string()).unwrap_or_default();
@@ -102,7 +103,7 @@ impl Page {
                 Some(avg) => format!("{:.2}\t{avg:.2}\t{:.2}", r.stats.min, r.stats.max),
                 None => "\t\t".into(),
             };
-            out += &format!("{}\t{ip}\t{}\t{:.0}\t{times}\n", r.host, r.state(), r.stats.loss_percent());
+            out += &format!("{}\t{ip}\t{}\t{:.0}\t{times}\n", r.host, r.state(running), r.stats.loss_percent());
         }
         out
     }
@@ -140,8 +141,9 @@ impl Page {
         let rows: Vec<&Row> = self.rows.iter().filter(|r| !self.only_alive || r.stats.received > 0).collect();
         let alive = self.rows.iter().filter(|r| r.stats.received > 0).count();
         let title = format!("{} {alive} / {}", tr("在线", "Alive"), self.rows.len());
-        section(ui, &title, Some(&|| Self::as_text(&rows)));
+        section(ui, &title, Some(&|| Self::as_text(&rows, self.job.is_some())));
         let p = palette(ui);
+        let running = self.job.is_some(); // as of now, not of before the button was drawn
         let columns = [
             Column { title: tr("主机", "Host"), share: 2.4 },
             Column { title: tr("状态", "State"), share: 1.8 },
@@ -163,7 +165,7 @@ impl Page {
             let loss = if s.sent > 0 { format!("{:.0}%", s.loss_percent()) } else { "—".into() };
             vec![
                 (r.host.clone(), None),
-                (r.state(), Some(color)),
+                (r.state(running), Some(color)),
                 (loss, None),
                 (ms(s.avg().map(|_| s.min)), None),
                 (ms(s.avg()), None),
